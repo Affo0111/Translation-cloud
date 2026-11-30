@@ -38,7 +38,7 @@ __version__ = "2.5.0-styled"
 # 引擎构建标记：改了 translator.py 内部实现后，同步把 UI 里的
 # _EXPECTED_ENGINE_BUILD 改成同一个值，长驻 Streamlit 进程刷新页面就会自动
 # reload，不必重启服务（见 translator_streamlit.py 顶部「版本自愈」）。
-ENGINE_BUILD = "2026-11-12-media-skip"
+ENGINE_BUILD = "2026-11-30-no-delivery"
 
 
 # ╔════════════════════════════════════════════════════════════════════════════╗
@@ -926,6 +926,10 @@ def strip_rule_comments(rule_text: str) -> str:
 
 #: 敏感货标记关键字
 SENSITIVE_MARKER = "敏感货"
+#: 取消购买配送服务标记关键字
+#: 用法：在该 SKU 规则最下方单独写一行 `[取消购买配送服务]`。
+#: 命中后，即使「买家选择渠道类型」是经济线，「购买配送服务」也填 2（默认填 1）。
+NO_DELIVERY_MARKER = "取消购买配送服务"
 
 
 def _is_sensitive_marker_segment(segment: str) -> bool:
@@ -951,6 +955,25 @@ def _is_sensitive_marker_segment(segment: str) -> bool:
     if s.startswith("[") and s.endswith("]"):
         s = s[1:-1]
     return s == SENSITIVE_MARKER
+
+
+def _is_no_delivery_marker_segment(segment: str) -> bool:
+    """
+    判断一条子规则片段是否就是「取消购买配送服务」标记。
+
+    容错规则与敏感货标记一致：允许方括号内外空格、全角方括号、
+    全角空格、裸写（不带方括号）。
+    """
+    if not segment:
+        return False
+    s = str(segment).strip()
+    if not s:
+        return False
+    s = s.replace("［", "[").replace("］", "]")
+    s = re.sub(r"\s+", "", s).lower()
+    if s.startswith("[") and s.endswith("]"):
+        s = s[1:-1]
+    return s == NO_DELIVERY_MARKER
 
 
 def _strip_sensitive_marker(rule_str: str) -> Tuple[str, bool]:
@@ -991,6 +1014,45 @@ def _strip_sensitive_marker(rule_str: str) -> Tuple[str, bool]:
         return text, False
     # 被摘除后会留下空段（如 `a;;b`），parse_rule 自身会跳过空段，安全。
     return ";".join(kept), True
+
+
+def _strip_no_delivery_marker(rule_str: str) -> Tuple[str, bool]:
+    """
+    从规则串中摘除 `[取消购买配送服务]` 标记。
+
+    Returns:
+        (清洗后的规则串, 是否命中标记)
+        未命中标记时原样返回，避免无谓改写。
+    """
+    if not rule_str:
+        return rule_str, False
+
+    text = str(rule_str)
+    normalized = (
+        text.replace("\r\n", ";").replace("\n", ";")
+            .replace("<br>", ";").replace("<BR>", ";")
+    )
+
+    kept: List[str] = []
+    hit = False
+    for seg in normalized.split(";"):
+        if _is_no_delivery_marker_segment(seg):
+            hit = True
+            continue
+        kept.append(seg)
+
+    if not hit:
+        return text, False
+    return ";".join(kept), True
+
+
+def _strip_all_markers(rule_str: str) -> Tuple[str, bool, bool]:
+    """
+    依次摘除两种标记，返回 (清洗后的规则, 是否敏感货, 是否取消购买配送服务)。
+    """
+    clean, is_sensitive = _strip_sensitive_marker(rule_str)
+    clean2, is_no_delivery = _strip_no_delivery_marker(clean)
+    return clean2, is_sensitive, is_no_delivery
 
 
 # ╔════════════════════════════════════════════════════════════════════════════╗
@@ -1037,12 +1099,20 @@ class TemplateRules(dict):
         super().__init__(*args, **kwargs)
         #: 被标记为敏感货的 SKU 集合（元素为已 strip 的 SKU 字符串）
         self.sensitive_skus: set = set()
+        #: 写了 [取消购买配送服务] 的 SKU 集合（经济线时配送服务也填 2）
+        self.no_delivery_skus: set = set()
 
     def is_sensitive(self, sku) -> bool:
         """判断 SKU 是否敏感货（对 None/空值安全）。"""
         if sku is None:
             return False
         return str(sku).strip() in self.sensitive_skus
+
+    def is_no_delivery(self, sku) -> bool:
+        """判断 SKU 是否写了 [取消购买配送服务]（对 None/空值安全）。"""
+        if sku is None:
+            return False
+        return str(sku).strip() in self.no_delivery_skus
 
 
 def _is_sensitive_sku(template, sku) -> bool:
@@ -1062,6 +1132,26 @@ def _is_sensitive_sku(template, sku) -> bool:
     sensitive = getattr(template, "sensitive_skus", None) or ()
     try:
         return str(sku).strip() in sensitive
+    except TypeError:
+        return False
+
+
+def _is_no_delivery_sku(template, sku) -> bool:
+    """
+    从模板容器读取「该 SKU 是否写了 [取消购买配送服务]」。
+    兼容普通 dict（无标记信息）——此时返回 False。
+    """
+    if template is None or sku is None:
+        return False
+    checker = getattr(template, "is_no_delivery", None)
+    if callable(checker):
+        try:
+            return bool(checker(sku))
+        except Exception:
+            pass
+    marked = getattr(template, "no_delivery_skus", None) or ()
+    try:
+        return str(sku).strip() in marked
     except TypeError:
         return False
 
@@ -1111,29 +1201,35 @@ def load_template(template_path: str) -> TemplateRules:
     parsed_template = TemplateRules()
     parse_errors = 0
     for sku, rule_str in template.items():
-        # ── 先摘除敏感货标记，剩下的才是真正的翻译规则 ──
-        clean_rule, is_sensitive = _strip_sensitive_marker(rule_str)
+        # ── 先摘除标记（敏感货 / 取消购买配送服务），剩下的才是真正的翻译规则 ──
+        clean_rule, is_sensitive, is_no_delivery = _strip_all_markers(rule_str)
         if is_sensitive:
             parsed_template.sensitive_skus.add(sku)
             logger.info(
                 f"SKU {sku!r}: 已标记为敏感货"
                 f"（处理订单时将在「客人图片」列写入 1）"
             )
+        if is_no_delivery:
+            parsed_template.no_delivery_skus.add(sku)
+            logger.info(
+                f"SKU {sku!r}: 已标记为「取消购买配送服务」"
+                f"（渠道为经济线时「购买配送服务」也填 2）"
+            )
 
         if not clean_rule or not clean_rule.strip():
-            # 空规则；或整条规则只有 [敏感货] 标记 → 合法，不算解析失败
+            # 空规则；或整条规则只有标记 → 合法，不算解析失败
             parsed_template[sku] = []
             continue
 
         rules = parse_rule(clean_rule)
         if rules:
             parsed_template[sku] = rules
-        elif is_sensitive:
-            # 标记之外的规则解析失败：保留敏感货标记，但错误照报不静默
+        elif is_sensitive or is_no_delivery:
+            # 标记之外的规则解析失败：保留标记，但错误照报不静默
             parsed_template[sku] = []
             parse_errors += 1
             logger.warning(
-                f"SKU {sku!r} 除 [敏感货] 外的规则解析失败（敏感货标记已保留）: "
+                f"SKU {sku!r} 除标记外的规则解析失败（标记已保留）: "
                 f"{clean_rule!r}"
             )
         else:
@@ -1144,7 +1240,8 @@ def load_template(template_path: str) -> TemplateRules:
         logger.warning(f"共有 {parse_errors} 条规则解析失败")
     logger.info(
         f"成功加载 {len(parsed_template)} 条SKU规则"
-        f"（其中敏感货 {len(parsed_template.sensitive_skus)} 个）"
+        f"（其中敏感货 {len(parsed_template.sensitive_skus)} 个"
+        f"，取消购买配送服务 {len(parsed_template.no_delivery_skus)} 个）"
     )
 
     return parsed_template
@@ -1611,6 +1708,7 @@ def process_orders_preserve_format(orders_path, output_path, template):
     ac_as_filled = 0  # 统计 AC/AS 填充次数
     sensitive_marked = 0    # 统计敏感货标记成功行数
     sensitive_skipped = 0   # 统计敏感货因缺列未标记行数
+    no_delivery_adjusted = 0  # 统计因 [取消购买配送服务] 把配送服务改成 2 的行数
     ac_as_map = {}     # {excel_row: {col_letter: value}} — 供 openpyxl 覆写
     for idx, row in df.iterrows():
         excel_row = idx + 2  # +2: 0-based pandas index → 1-based Excel row
@@ -1632,6 +1730,10 @@ def process_orders_preserve_format(orders_path, output_path, template):
                 urgent_val = str(raw).strip().upper() if pd.notna(raw) else ""
             ch_val = "快递" if urgent_val == "Y" else "经济线"
             dv_val = "2" if urgent_val == "Y" else "1"
+            # ── 该 SKU 写了 [取消购买配送服务]：走经济线时配送服务也填 2 ──
+            if dv_val == "1" and _is_no_delivery_sku(template, sku):
+                dv_val = "2"
+                no_delivery_adjusted += 1
             row_updates[channel_col_letter] = ch_val
             row_updates[delivery_col_letter] = dv_val
             ac_as_filled += 1
@@ -1667,7 +1769,11 @@ def process_orders_preserve_format(orders_path, output_path, template):
                 logger.error(f"SKU {sku!r}: 规则执行异常: {e}")
                 error_count += 1
 
-    logger.info(f"AC/AS填充完成: 共填充 {ac_as_filled} 行, updates={len(updates)} 行")
+    logger.info(
+        f"AC/AS填充完成: 共填充 {ac_as_filled} 行"
+        f"（其中 {no_delivery_adjusted} 行按 [取消购买配送服务] 填 2）, "
+        f"updates={len(updates)} 行"
+    )
 
     # ── 第3步：解压 → 修改 sheet1.xml → 重新打包 ──
     if updates:
