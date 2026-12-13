@@ -38,7 +38,7 @@ logger = logging.getLogger(__name__)
 #   ★ 以后改 translator.py：把 translator.py 的 ENGINE_BUILD 与下面
 #     _EXPECTED_ENGINE_BUILD 一起改成同一个新值即可触发自愈。
 import translator as _translator_mod
-_EXPECTED_ENGINE_BUILD = "2026-12-13-worksheet-dynamic"
+_EXPECTED_ENGINE_BUILD = "2026-12-13-ship-country"
 if getattr(_translator_mod, "ENGINE_BUILD", None) != _EXPECTED_ENGINE_BUILD:
     import importlib
     try:
