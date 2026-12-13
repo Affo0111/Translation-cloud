@@ -38,7 +38,7 @@ __version__ = "2.5.0-styled"
 # 引擎构建标记：改了 translator.py 内部实现后，同步把 UI 里的
 # _EXPECTED_ENGINE_BUILD 改成同一个值，长驻 Streamlit 进程刷新页面就会自动
 # reload，不必重启服务（见 translator_streamlit.py 顶部「版本自愈」）。
-ENGINE_BUILD = "2026-11-30-special-delivery"
+ENGINE_BUILD = "2026-12-13-worksheet-dynamic"
 
 
 # ╔════════════════════════════════════════════════════════════════════════════╗
@@ -1699,7 +1699,7 @@ def process_orders_preserve_format(orders_path, output_path, template):
     用 zipfile 直接操作 XLSX 底层 ZIP，只修改目标单元格 XML，保留一切原始内容。
     图片（xl/media/）、格式（xl/styles.xml）、列宽、行高、公式、合并单元格完全不动。
 
-    流程：pandas 读取数据 → 处理 → 解压（跳过图片）→ 修改 sheet1.xml → 重新打包。
+    流程：pandas 读取数据 → 处理 → 解压（跳过图片）→ 修改首张工作表 XML → 重新打包。
     图片从原包直接复制，不解压落盘、不做二次压缩，避免图片多时耗时成倍增长。
 
     敏感货标记与翻译在同一趟循环内完成，并合并进同一批 XML 更新：
@@ -1868,7 +1868,7 @@ def process_orders_preserve_format(orders_path, output_path, template):
         f"updates={len(updates)} 行"
     )
 
-    # ── 第3步：解压 → 修改 sheet1.xml → 重新打包 ──
+    # ── 第3步：解压 → 修改首张工作表 XML → 重新打包 ──
     if updates:
         tmpdir = tempfile.mkdtemp()
         try:
@@ -1885,10 +1885,58 @@ def process_orders_preserve_format(orders_path, output_path, template):
                         continue
                     zf.extract(_info, tmpdir)
 
-            # 3b. 找到工作表文件
-            sheet_path = os.path.join(tmpdir, 'xl', 'worksheets', 'sheet1.xml')
+            # 3b. 找到「首张工作表」对应的 XML 文件。
+            # ★ 不能写死 sheet1.xml：不同导出工具的首张表可能落在
+            #   sheet2.xml / sheet.xml 等（关系表 Target 说了算）。写死的话
+            #   遇到这类文件直接 FileNotFoundError，整个转化失败。
+            # 定位方式与 _update_xlsx_cells_lightweight 一致：
+            #   xl/workbook.xml 里第一个 <sheet> 的 r:id → xl/_rels/workbook.xml.rels 的 Target
+            _NS_WB = 'http://schemas.openxmlformats.org/spreadsheetml/2006/main'
+            _REL_ID = '{http://schemas.openxmlformats.org/officeDocument/2006/relationships}id'
+            _sheet_rel = 'xl/worksheets/sheet1.xml'
+            _wb_file = os.path.join(tmpdir, 'xl', 'workbook.xml')
+            _rels_file = os.path.join(tmpdir, 'xl', '_rels', 'workbook.xml.rels')
+            if os.path.exists(_wb_file):
+                try:
+                    _wb_root = ET.parse(_wb_file).getroot()
+                    _sheets = _wb_root.find('{%s}sheets' % _NS_WB)
+                    _first = _sheets.find('{%s}sheet' % _NS_WB) if _sheets is not None else None
+                    _r_id = _first.get(_REL_ID) if _first is not None else None
+                    if _r_id and os.path.exists(_rels_file):
+                        for _rel in ET.parse(_rels_file).getroot():
+                            if _rel.get('Id') != _r_id:
+                                continue
+                            _target = (_rel.get('Target') or '').replace('\\', '/')
+                            if _target:
+                                _t = _target.lstrip('/')
+                                # Target 相对 xl/ 目录；兼容绝对写法与带 xl/ 前缀的写法
+                                if _t.startswith('xl/'):
+                                    _sheet_rel = _t
+                                else:
+                                    _sheet_rel = os.path.normpath(
+                                        os.path.join('xl', _t)).replace('\\', '/')
+                            break
+                except Exception as _e:
+                    logger.warning(f"读取 workbook.xml 定位工作表失败，改用兜底查找: {_e}")
+
+            sheet_path = os.path.join(tmpdir, *_sheet_rel.split('/'))
             if not os.path.exists(sheet_path):
-                raise FileNotFoundError(f"工作表文件不存在: {sheet_path}")
+                # 兜底：常见命名 → 目录内唯一 xml
+                _cand = [os.path.join(tmpdir, 'xl', 'worksheets', n)
+                         for n in ('sheet1.xml', 'sheet.xml')]
+                _hit = next((p for p in _cand if os.path.exists(p)), None)
+                if _hit is None:
+                    _ws_dir = os.path.join(tmpdir, 'xl', 'worksheets')
+                    _xmls = (sorted(os.path.join(_ws_dir, f) for f in os.listdir(_ws_dir)
+                                    if f.lower().endswith('.xml'))
+                             if os.path.isdir(_ws_dir) else [])
+                    _hit = _xmls[0] if len(_xmls) == 1 else None
+                if _hit is None:
+                    raise FileNotFoundError(
+                        f"工作表文件不存在: {sheet_path}（workbook.xml 指向 {_sheet_rel!r}，"
+                        f"兜底也没找到 sheet1.xml / sheet.xml）")
+                sheet_path = _hit
+            logger.debug(f"工作表定位: {os.path.relpath(sheet_path, tmpdir)}")
 
             # 修复1：先读取原始 XML，清理重复的 xmlns 属性后再解析
             _ns_uri = 'http://schemas.openxmlformats.org/spreadsheetml/2006/main'
@@ -2105,7 +2153,7 @@ def process_orders_preserve_format(orders_path, output_path, template):
                     row_elem.remove(_c)
                     row_elem.insert(_i, _c)
 
-            # 写回修改后的 sheet1.xml
+            # 写回修改后的工作表 XML
             tree.write(sheet_path, xml_declaration=True, encoding='UTF-8')
 
             # 3e. 写回 sharedStrings.xml（重建，避免 ET 命名空间问题）
@@ -2124,11 +2172,12 @@ def process_orders_preserve_format(orders_path, output_path, template):
 
             # 修复2：验证文件写入成功
             if os.path.exists(sheet_path) and os.path.getsize(sheet_path) > 0:
-                logger.debug(f"sheet1.xml 写入成功，大小: {os.path.getsize(sheet_path)} 字节")
+                logger.debug(f"{os.path.basename(sheet_path)} 写入成功，大小: {os.path.getsize(sheet_path)} 字节")
             else:
-                raise RuntimeError("sheet1.xml 写入失败")
+                raise RuntimeError(f"{os.path.basename(sheet_path)} 写入失败")
 
-            # 修复3：更新 [Content_Types].xml
+            # 修复3：更新 [Content_Types].xml（按实际工作表部件名，不写死 sheet1.xml）
+            _sheet_part = '/' + _sheet_rel
             ct_path = os.path.join(tmpdir, '[Content_Types].xml')
             if os.path.exists(ct_path):
                 ct_tree = ET.parse(ct_path)
@@ -2136,13 +2185,13 @@ def process_orders_preserve_format(orders_path, output_path, template):
                 
                 found = False
                 for elem in ct_root.findall('Override'):
-                    if elem.get('PartName') == '/xl/worksheets/sheet1.xml':
+                    if elem.get('PartName') == _sheet_part:
                         found = True
                         break
                 
                 if not found:
                     override = ET.SubElement(ct_root, 'Override')
-                    override.set('PartName', '/xl/worksheets/sheet1.xml')
+                    override.set('PartName', _sheet_part)
                     override.set('ContentType', 'application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml')
                     ct_tree.write(ct_path, xml_declaration=True, encoding='UTF-8')
                     logger.debug("已更新 [Content_Types].xml")
