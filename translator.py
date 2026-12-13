@@ -38,7 +38,7 @@ __version__ = "2.5.0-styled"
 # 引擎构建标记：改了 translator.py 内部实现后，同步把 UI 里的
 # _EXPECTED_ENGINE_BUILD 改成同一个值，长驻 Streamlit 进程刷新页面就会自动
 # reload，不必重启服务（见 translator_streamlit.py 顶部「版本自愈」）。
-ENGINE_BUILD = "2026-12-13-worksheet-dynamic"
+ENGINE_BUILD = "2026-12-13-ship-country"
 
 
 # ╔════════════════════════════════════════════════════════════════════════════╗
@@ -1754,6 +1754,20 @@ def process_orders_preserve_format(orders_path, output_path, template):
     channel_col_name = _find_column(df, ["物流渠道", "运输方式", "物流", "渠道", "买家选择渠道类型"])
     delivery_col_name = _find_column(df, ["时效", "配送时效", "时效类型", "购买配送服务"])
 
+    # ── 收货国家列：决定「购买配送服务」按美国规则还是非美国规则填 ──
+    # 美国（US）→ 走原有默认/标记规则；其它国家 → 经济线与快递都填 2。
+    # 找不到这一列时按美国处理，保持对旧订单文件的原有行为不变。
+    country_col_name = _find_column(
+        df, ["收货国家(英文code)", "收货国家（英文code）", "收货国家(英文CODE)",
+             "收货国家", "收货国家代码", "ship-country", "ship_country", "country"]
+    )
+    if country_col_name:
+        country_col_letter = _col_idx_to_letter(list(df.columns).index(country_col_name) + 1)
+        logger.info(f"收货国家列识别: {country_col_name!r} -> {country_col_letter}")
+    else:
+        country_col_letter = None
+        logger.info("收货国家列: 未找到，全部按美国规则处理")
+
     if channel_col_name:
         channel_col_letter = _col_idx_to_letter(list(df.columns).index(channel_col_name) + 1)
         logger.info(f"物流渠道列: {channel_col_name!r} -> {channel_col_letter}")
@@ -1767,6 +1781,17 @@ def process_orders_preserve_format(orders_path, output_path, template):
     else:
         delivery_col_letter = 'AS'
         logger.info(f"时效列: 固定位置 {delivery_col_letter}")
+
+    # ── 兜底列号撞车保护 ──
+    # 兜底的 AC / AS 是老订单模板的惯例位置；但如果这两列已经被别的语义占用
+    # （例如 AC 是「收货国家」），写渠道/配送服务就会把国家或积分列冲掉。
+    # 宁可少填一列，也不覆盖数据。
+    if country_col_letter and channel_col_letter == country_col_letter:
+        logger.warning(
+            f"物流渠道列的兜底位置 {channel_col_letter} 与「收货国家」列冲突，已跳过渠道填充"
+        )
+        channel_col_letter = None
+        delivery_col_letter = None
 
     # ── 客人图片列：敏感货标记的写入目标（按列名定位，不硬编码列号）──
     # 不同订单模板列结构不同（如 pet6.xls 在 G 列、CG11.7.xls 在 I 列），
@@ -1797,6 +1822,7 @@ def process_orders_preserve_format(orders_path, output_path, template):
     sensitive_skipped = 0   # 统计敏感货因缺列未标记行数
     no_delivery_adjusted = 0  # 统计因 [取消购买配送服务] 把配送服务改成 2 的行数
     special_delivery_adjusted = 0  # 统计因 [特殊购买配送服务] 把配送服务改成 3 的行数
+    non_us_adjusted = 0     # 统计因「收货国家不是 US」把配送服务填 2 的行数
     ac_as_map = {}     # {excel_row: {col_letter: value}} — 供 openpyxl 覆写
     for idx, row in df.iterrows():
         excel_row = idx + 2  # +2: 0-based pandas index → 1-based Excel row
@@ -1817,15 +1843,31 @@ def process_orders_preserve_format(orders_path, output_path, template):
                 raw = row.iloc[urgent_col_index]
                 urgent_val = str(raw).strip().upper() if pd.notna(raw) else ""
             ch_val = "快递" if urgent_val == "Y" else "经济线"
-            dv_val = "2" if urgent_val == "Y" else "1"
-            # ── 经济线时的两种特殊标记（两个都写时特殊优先，填 3）──
-            if dv_val == "1":
-                if _is_special_delivery_sku(template, sku):
-                    dv_val = "3"
-                    special_delivery_adjusted += 1
-                elif _is_no_delivery_sku(template, sku):
-                    dv_val = "2"
-                    no_delivery_adjusted += 1
+
+            # ── 收货国家判定 ──
+            # US → 原有的默认/标记规则；其它国家 → 经济线与快递都填 2。
+            # 空值当作 US（旧订单文件没有这一列或没填时，行为保持原样）。
+            country_val = ""
+            if country_col_name is not None and pd.notna(row[country_col_name]):
+                country_val = str(row[country_col_name]).strip().upper()
+            is_us = country_val in ("", "US")
+            if country_val and not is_us:
+                non_us_adjusted += 1
+
+            if is_us:
+                dv_val = "2" if urgent_val == "Y" else "1"
+                # ── 经济线时的两种特殊标记（两个都写时特殊优先，填 3）──
+                if dv_val == "1":
+                    if _is_special_delivery_sku(template, sku):
+                        dv_val = "3"
+                        special_delivery_adjusted += 1
+                    elif _is_no_delivery_sku(template, sku):
+                        dv_val = "2"
+                        no_delivery_adjusted += 1
+            else:
+                # 非美国：不分经济线/快递，也不看标记，统一填 2
+                dv_val = "2"
+
             row_updates[channel_col_letter] = ch_val
             row_updates[delivery_col_letter] = dv_val
             ac_as_filled += 1
@@ -1863,7 +1905,8 @@ def process_orders_preserve_format(orders_path, output_path, template):
 
     logger.info(
         f"AC/AS填充完成: 共填充 {ac_as_filled} 行"
-        f"（取消购买配送服务 {no_delivery_adjusted} 行填 2"
+        f"（非美国按 2 填 {non_us_adjusted} 行"
+        f"，取消购买配送服务 {no_delivery_adjusted} 行填 2"
         f"，特殊购买配送服务 {special_delivery_adjusted} 行填 3）, "
         f"updates={len(updates)} 行"
     )
