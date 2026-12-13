@@ -81,8 +81,15 @@ def compile_attribute(xlsx_path):
     """
     import openpyxl
     wb = openpyxl.load_workbook(xlsx_path, data_only=True)
-    ws = wb["data"] if "data" in wb.sheetnames else wb.active
-    rows = list(ws.iter_rows(values_only=True))
+    # 读完全部单元格值后立刻关闭工作簿：反复上传/入库属性表时，
+    # 不关会占着文件句柄并让内存里的 workbook 滞留。
+    # 注意 iter_rows 是惰性的，必须先把结果落成 list 再关，
+    # 否则关闭后再迭代会抛异常。
+    try:
+        ws = wb["data"] if "data" in wb.sheetnames else wb.active
+        rows = list(ws.iter_rows(values_only=True))
+    finally:
+        wb.close()
 
     header = rows[0] if rows else []
     # 定位「定制图id」列（callie 商品id 来源，AX 列要填的值）。
