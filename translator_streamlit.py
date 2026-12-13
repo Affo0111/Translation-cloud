@@ -38,7 +38,7 @@ logger = logging.getLogger(__name__)
 #   ★ 以后改 translator.py：把 translator.py 的 ENGINE_BUILD 与下面
 #     _EXPECTED_ENGINE_BUILD 一起改成同一个新值即可触发自愈。
 import translator as _translator_mod
-_EXPECTED_ENGINE_BUILD = "2026-11-30-special-delivery"
+_EXPECTED_ENGINE_BUILD = "2026-12-13-worksheet-dynamic"
 if getattr(_translator_mod, "ENGINE_BUILD", None) != _EXPECTED_ENGINE_BUILD:
     import importlib
     try:
@@ -58,7 +58,11 @@ try:
         _col_idx_to_letter,
         # 敏感货标记（[敏感货]）
         SENSITIVE_MARKER,
+        # 两种购买配送服务标记（[取消购买配送服务] / [特殊购买配送服务]）
+        NO_DELIVERY_MARKER,
+        SPECIAL_DELIVERY_MARKER,
         TemplateRules,
+        _strip_all_markers,
         _strip_sensitive_marker,
         _is_sensitive_marker_segment,
         _is_sensitive_sku,
@@ -652,16 +656,24 @@ def _run_conversion() -> bool:
         )
         st.session_state.processing_done = True
         # 自动收录模板规则
-        # 敏感货 SKU 在收录时补回 [敏感货] 标记，避免规则库丢失标记信息
+        # 敏感货 SKU 在收录时补回 [敏感货] 标记，避免规则库丢失标记信息。
+        # ★ 一个 SKU 只收录一次：Rule.original 存的是整条规则串，
+        #   原来按子规则循环会把同一条规则重复入库（use_count 被刷高 / 出现重复项）。
         if modified > 0 and st.session_state.template_rules:
             for sku, rules in st.session_state.template_rules.items():
-                _sku_is_sensitive = _is_sensitive_sku(
-                    st.session_state.template_rules, sku)
+                if not rules:
+                    continue  # 只有标记、没有翻译规则 → 没什么可收录
+                # 合并该 SKU 的整组规则（正常情况所有 Rule 共享同一份原文，只留一条）
+                _parts = []
                 for r in rules:
-                    _rule_text = r.original
-                    if _sku_is_sensitive:
-                        _rule_text = f"{_rule_text};[{SENSITIVE_MARKER}]"
-                    _record_template(sku, _rule_text)
+                    if r.original not in _parts:
+                        _parts.append(r.original)
+                _rule_text = ";".join(_parts)
+                # 标记只补一次，且不重复叠加
+                if _is_sensitive_sku(st.session_state.template_rules, sku) \
+                        and SENSITIVE_MARKER not in _rule_text:
+                    _rule_text = f"{_rule_text};[{SENSITIVE_MARKER}]"
+                _record_template(sku, _rule_text)
         _cleanup(st.session_state.get("_prev_result_path"))
         return True
     except Exception as e:
@@ -835,9 +847,10 @@ def _load_template_with_errors(file_path: str):
         rule_str = str(row[rule_col]).strip() if pd.notna(row[rule_col]) else ""
         excel_row = idx + 2
         if sku and rule_str:
-            # 先摘除 [敏感货] 标记再判断——只写了标记、没有翻译规则的 SKU 是合法的，
-            # 不应被当成「规则解析失败」报出来。
-            clean_rule, _is_sensitive = _strip_sensitive_marker(rule_str)
+            # 先摘除三种标记（[敏感货] / [取消购买配送服务] / [特殊购买配送服务]）再判断——
+            # 只写了标记、没有翻译规则的 SKU 是合法的，不应被当成「规则解析失败」报出来。
+            # 只摘 [敏感货] 的旧写法会把「仅配了配送服务标记」的 SKU 误判成解析失败。
+            clean_rule, _is_sensitive, _is_no_delivery, _is_special = _strip_all_markers(rule_str)
             if not clean_rule or not clean_rule.strip():
                 continue
             # 如果 SKU 不在解析结果中（或为空列表），说明解析失败
@@ -884,10 +897,15 @@ def _parse_template_from_df(df: pd.DataFrame):
         rule_str = str(row[rule_col]).strip() if pd.notna(row[rule_col]) else ""
         excel_row = idx + 2
         if sku and rule_str:
-            # 识别并摘除 [敏感货] 标记（标记不参与翻译解析）
-            clean_rule, is_sensitive = _strip_sensitive_marker(rule_str)
+            # 摘除三种标记（标记不参与翻译解析），并登记到对应的 SKU 集合。
+            # 与 _load_template_with_errors 保持一致：只摘 [敏感货] 会漏掉两种配送标记。
+            clean_rule, is_sensitive, is_no_delivery, is_special = _strip_all_markers(rule_str)
             if is_sensitive:
                 parsed.sensitive_skus.add(sku)
+            if is_no_delivery:
+                parsed.no_delivery_skus.add(sku)
+            if is_special:
+                parsed.special_delivery_skus.add(sku)
             if not clean_rule or not clean_rule.strip():
                 # 只有标记、没有翻译规则 → 合法
                 parsed[sku] = []
@@ -895,12 +913,12 @@ def _parse_template_from_df(df: pd.DataFrame):
             rules = parse_rule(clean_rule)
             if rules:
                 parsed[sku] = rules
-            elif is_sensitive:
+            elif is_sensitive or is_no_delivery or is_special:
                 parsed[sku] = []
                 errors.append({
                     "来源": "模板解析", "SKU": sku, "Excel行号": excel_row,
                     "问题规则": clean_rule, "错误类型": "规则解析失败",
-                    "错误原因": "除 [敏感货] 外的规则解析后无有效结果",
+                    "错误原因": "除标记外的规则解析后无有效结果",
                 })
             else:
                 errors.append({
@@ -935,7 +953,10 @@ with col1, _step_card("步骤1：上传模板"):
             st.error("❌ 上传的是 Windows 快捷方式（.lnk），不是真实 Excel。请右键快捷方式→「打开文件所在位置」，选真实的 .xlsx/.xls 上传。")
             st.session_state.template_saved = False
         else:
+            # 换模板前先清掉旧模板的临时文件（result_path 另行清理，别混在一起）
+            _cleanup(st.session_state.get("template_path"))
             _cleanup(st.session_state.result_path)
+            st.session_state.result_path = None
             tmp = tempfile.NamedTemporaryFile(suffix=".xlsx", delete=False)
             tmp.write(template_file.getbuffer())
             tmp.close()
@@ -963,6 +984,9 @@ with col1, _step_card("步骤1：上传模板"):
             unsafe_allow_html=True,
         )
         if st.button("🗑️ 清除", key="clear_template", use_container_width=True):
+            # 先把临时文件清掉，再重置状态（template_path 原来没被重置，会留下悬挂路径）
+            _cleanup(st.session_state.get("template_path"))
+            st.session_state.template_path = None
             for k in ["template_df", "template_name", "template_saved", "template_rules",
                 "parse_errors_list", "csv_template_text", "processing_done"]:
                 st.session_state[k] = None if k.endswith("_df") or k.endswith("_rules") else (
@@ -979,6 +1003,7 @@ with col2, _step_card("步骤2：上传订单"):
     if orders_file is not None:
         _cleanup(st.session_state.orders_path)
         _cleanup(st.session_state.result_path)
+        st.session_state.result_path = None
         tmp = tempfile.NamedTemporaryFile(suffix=".xlsx", delete=False)
         tmp.write(orders_file.getbuffer())
         tmp.close()
