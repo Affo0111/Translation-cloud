@@ -38,7 +38,7 @@ __version__ = "2.5.0-styled"
 # 引擎构建标记：改了 translator.py 内部实现后，同步把 UI 里的
 # _EXPECTED_ENGINE_BUILD 改成同一个值，长驻 Streamlit 进程刷新页面就会自动
 # reload，不必重启服务（见 translator_streamlit.py 顶部「版本自愈」）。
-ENGINE_BUILD = "2026-12-13-ship-country"
+ENGINE_BUILD = "2026-12-25-sheet-select"
 
 
 # ╔════════════════════════════════════════════════════════════════════════════╗
@@ -1236,7 +1236,20 @@ def _is_special_delivery_sku(template, sku) -> bool:
         return False
 
 
-def load_template(template_path: str) -> TemplateRules:
+def list_template_sheets(template_path: str) -> List[str]:
+    """列出模板工作簿的全部子表名（按工作簿中的顺序）；读不出来返回 []。"""
+    try:
+        xf = pd.ExcelFile(template_path)
+        try:
+            return list(xf.sheet_names)
+        finally:
+            xf.close()
+    except Exception as e:
+        logger.warning(f"读取模板子表列表失败: {e}")
+        return []
+
+
+def load_template(template_path: str, sheet_name=None) -> TemplateRules:
     """
     加载学习模板。
 
@@ -1245,8 +1258,13 @@ def load_template(template_path: str) -> TemplateRules:
 
     「翻译模板」列里单独写的 `[敏感货]` 会被识别为该 SKU 的敏感货标记，
     并从规则中摘除（不参与翻译解析）。
+
+    sheet_name：只读指定子表（两个店铺的模板合并在一个工作簿里时用）；
+                不传或空 → 读第一个子表，保持原来的行为。
     """
-    df = pd.read_excel(template_path, dtype=str)
+    _sheet = 0 if (sheet_name is None or sheet_name == "") else sheet_name
+    logger.info(f"模板子表: {_sheet!r}")
+    df = pd.read_excel(template_path, dtype=str, sheet_name=_sheet)
 
     # 查找列（B列=第2列，但pandas用header读取，不一定按位置）
     # 尝试按列名查找
