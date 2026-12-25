@@ -38,7 +38,7 @@ logger = logging.getLogger(__name__)
 #   ★ 以后改 translator.py：把 translator.py 的 ENGINE_BUILD 与下面
 #     _EXPECTED_ENGINE_BUILD 一起改成同一个新值即可触发自愈。
 import translator as _translator_mod
-_EXPECTED_ENGINE_BUILD = "2026-12-13-ship-country"
+_EXPECTED_ENGINE_BUILD = "2026-12-25-sheet-select"
 if getattr(_translator_mod, "ENGINE_BUILD", None) != _EXPECTED_ENGINE_BUILD:
     import importlib
     try:
@@ -53,6 +53,7 @@ try:
         parse_rule,
         apply_rules,
         load_template,
+        list_template_sheets,
         process_orders_preserve_format,
         _update_xlsx_cells_lightweight,
         _col_idx_to_letter,
@@ -537,6 +538,9 @@ with _h_right:
 for key, default in [
     ("template_df", None), ("template_name", ""), ("template_saved", False),
     ("template_rules", None), ("parse_errors_list", []),
+    ("template_sheets", []), ("template_sheet", ""),
+    ("template_upload_id", None), ("template_cleared_id", None),
+    ("orders_upload_id", None), ("orders_cleared_id", None),
     ("orders_df", None), ("orders_name", ""), ("orders_saved", False),
     ("orders_wb", None), ("orders_path", None),
     ("result_path", None), ("stat_modified", 0), ("stat_skipped", 0), ("stat_ac_as", 0),
@@ -822,16 +826,19 @@ def _format_template_multiline(tmpl: str) -> str:
 # ║  辅助：模板解析 → 调用 translator.load_template                  ║
 # ╚════════════════════════════════════════════════════════════════╝
 
-def _load_template_with_errors(file_path: str):
+def _load_template_with_errors(file_path: str, sheet_name=None):
     """
     调用 translator.load_template 获取解析后的模板，
     同时读取原始数据生成错误报告。
+
+    sheet_name：只读指定子表；不传 → 第一个子表。
     """
+    _sheet = 0 if (sheet_name is None or sheet_name == "") else sheet_name
     # 核心解析（来自 translator.py）
-    parsed = load_template(file_path)
+    parsed = load_template(file_path, sheet_name=_sheet)
 
     # 读取原始数据生成错误报告
-    df = pd.read_excel(file_path, dtype=str)
+    df = pd.read_excel(file_path, dtype=str, sheet_name=_sheet)
     sku_col = _find_column(df, ["SKU", "sku", "商品编码"])
     rule_col = _find_column(df, ["翻译模板", "规则", "rule", "template"])
     if sku_col is None and len(df.columns) >= 2:
@@ -949,9 +956,18 @@ with col1, _step_card("步骤1：上传模板"):
         type=["xlsx", "xls"], key="template_uploader", label_visibility="collapsed",
     )
     if template_file is not None:
+        # 上传文件的身份：Streamlit 每次上传给一个新 file_id。
+        # 同一个文件在后续 rerun 里会一直返回，不能每轮都重读一遍——
+        # 否则用户在下拉框里选的子表会被立刻冲回第一个；被「清除」的文件也不该复活。
+        _file_id = str(getattr(template_file, "file_id", "") or
+                       "%s|%s" % (template_file.name, getattr(template_file, "size", 0)))
+        _already = _file_id == st.session_state.get("template_upload_id")
+        _cleared = _file_id == st.session_state.get("template_cleared_id")
         if _is_shortcut(template_file):
             st.error("❌ 上传的是 Windows 快捷方式（.lnk），不是真实 Excel。请右键快捷方式→「打开文件所在位置」，选真实的 .xlsx/.xls 上传。")
             st.session_state.template_saved = False
+        elif _already or _cleared:
+            pass  # 同一份文件：已处理过 / 已被清除，保持现状
         else:
             # 换模板前先清掉旧模板的临时文件（result_path 另行清理，别混在一起）
             _cleanup(st.session_state.get("template_path"))
@@ -962,15 +978,24 @@ with col1, _step_card("步骤1：上传模板"):
             tmp.close()
             real_path = tmp.name
             try:
-                parsed, df, errors, _, _ = _load_template_with_errors(real_path)
+                # 一个工作簿可以有多个子表（每个店铺一个）；默认先读第一个
+                _sheets = list_template_sheets(real_path) or ["Sheet1"]
+                _first = _sheets[0]
+                parsed, df, errors, _, _ = _load_template_with_errors(real_path, sheet_name=_first)
                 st.session_state.processing_done = False
                 st.session_state.template_rules = parsed
                 st.session_state.template_df = df
                 st.session_state.template_name = template_file.name
                 st.session_state.template_saved = True
                 st.session_state.template_path = real_path
+                st.session_state.template_sheets = _sheets
+                st.session_state.template_sheet = _first
+                # 新模板：把下拉框的选择重置到第一个子表
+                st.session_state["template_sheet_pick"] = _first
                 st.session_state.parse_errors_list = errors
                 st.session_state.csv_template_text = ""
+                st.session_state.template_upload_id = _file_id
+                st.session_state.template_cleared_id = None
                 _ensure_callie_loaded()
             except Exception as e:
                 st.error(f"❌ {e}")
@@ -978,9 +1003,41 @@ with col1, _step_card("步骤1：上传模板"):
                 _cleanup(real_path)
 
     if st.session_state.template_saved:
+        _sheets = st.session_state.get("template_sheets") or []
+        _cur_sheet = st.session_state.get("template_sheet") or (_sheets[0] if _sheets else "")
+        if len(_sheets) > 1:
+            # 工作簿里有多张子表（两家店铺各一张）→ 让用户选这次用哪张
+            if st.session_state.get("template_sheet_pick") not in _sheets:
+                st.session_state["template_sheet_pick"] = _cur_sheet
+            _picked = st.selectbox(
+                "选择子表（店铺模板）", _sheets,
+                index=_sheets.index(_cur_sheet) if _cur_sheet in _sheets else 0,
+                key="template_sheet_pick",
+                help="这个工作簿里有多个子表：选哪张，就按哪张的翻译规则翻译订单。",
+            )
+        else:
+            _picked = _cur_sheet
+
+        # 切换了子表 → 按新子表重新加载规则，并作废上一轮的结果
+        if _picked and _picked != _cur_sheet:
+            try:
+                parsed, df, errors, _, _ = _load_template_with_errors(
+                    st.session_state.template_path, sheet_name=_picked)
+                st.session_state.template_rules = parsed
+                st.session_state.template_df = df
+                st.session_state.template_sheet = _picked
+                st.session_state.parse_errors_list = errors
+                st.session_state.processing_done = False
+                _cleanup(st.session_state.result_path)
+                st.session_state.result_path = None
+                st.rerun()
+            except Exception as e:
+                st.error(f"❌ 切换子表失败：{e}")
+
         st.markdown(
             f'<span class="saved-badge">✅ {st.session_state.template_name}'
-            f'（{len(st.session_state.template_df)} 行）</span>',
+            + (f' · 子表「{st.session_state.template_sheet}」' if len(_sheets) > 1 else '')
+            + f'（{len(st.session_state.template_df)} 行）</span>',
             unsafe_allow_html=True,
         )
         if st.button("🗑️ 清除", key="clear_template", use_container_width=True):
@@ -988,10 +1045,16 @@ with col1, _step_card("步骤1：上传模板"):
             _cleanup(st.session_state.get("template_path"))
             st.session_state.template_path = None
             for k in ["template_df", "template_name", "template_saved", "template_rules",
-                "parse_errors_list", "csv_template_text", "processing_done"]:
+                "parse_errors_list", "csv_template_text", "processing_done",
+                "template_sheets", "template_sheet"]:
                 st.session_state[k] = None if k.endswith("_df") or k.endswith("_rules") else (
-                    [] if k == "parse_errors_list" else "" if k == "template_name" or k == "csv_template_text" else False
+                    [] if k in ("parse_errors_list", "template_sheets") else
+                    "" if k in ("template_name", "csv_template_text", "template_sheet") else False
                 )
+            st.session_state.template_cleared_id = st.session_state.get("template_upload_id")
+            st.session_state.template_upload_id = None
+            # 下拉框的选择不用在这清：下次上传新模板时会被重置到第一个子表；
+            # 这里 pop 掉它的 key 会让控件状态失配，反而出错。
             st.rerun()
 
 # ── 列2：上传订单 ────────────────────────────────────────────────
@@ -1001,25 +1064,34 @@ with col2, _step_card("步骤2：上传订单"):
         type=["xlsx", "xls"], key="orders_uploader", label_visibility="collapsed",
     )
     if orders_file is not None:
-        _cleanup(st.session_state.orders_path)
-        _cleanup(st.session_state.result_path)
-        st.session_state.result_path = None
-        tmp = tempfile.NamedTemporaryFile(suffix=".xlsx", delete=False)
-        tmp.write(orders_file.getbuffer())
-        tmp.close()
-        try:
-            df = pd.read_excel(tmp.name, dtype=str)
-            st.session_state.orders_df = df
-            st.session_state.orders_name = orders_file.name
-            st.session_state.orders_path = tmp.name
-            st.session_state.orders_saved = True
-            st.session_state.csv_orders_text = ""
-            st.session_state.processing_done = False
-            st.session_state.auto_export_msg = None
-        except Exception as e:
-            st.error(f"❌ {e}")
-            st.session_state.orders_saved = False
-            _cleanup(tmp.name)
+        # 与模板同理：同一份上传文件在 rerun 里会一直返回，不能每轮重读——
+        # 否则转化完只要再点任何东西（比如导出），结果就会被清空重建。
+        _ord_id = str(getattr(orders_file, "file_id", "") or
+                      "%s|%s" % (orders_file.name, getattr(orders_file, "size", 0)))
+        if _ord_id == st.session_state.get("orders_upload_id") or                 _ord_id == st.session_state.get("orders_cleared_id"):
+            pass  # 同一份订单：已处理过 / 已被清除，保持现状
+        else:
+            _cleanup(st.session_state.orders_path)
+            _cleanup(st.session_state.result_path)
+            st.session_state.result_path = None
+            tmp = tempfile.NamedTemporaryFile(suffix=".xlsx", delete=False)
+            tmp.write(orders_file.getbuffer())
+            tmp.close()
+            try:
+                df = pd.read_excel(tmp.name, dtype=str)
+                st.session_state.orders_df = df
+                st.session_state.orders_name = orders_file.name
+                st.session_state.orders_path = tmp.name
+                st.session_state.orders_saved = True
+                st.session_state.csv_orders_text = ""
+                st.session_state.processing_done = False
+                st.session_state.auto_export_msg = None
+                st.session_state.orders_upload_id = _ord_id
+                st.session_state.orders_cleared_id = None
+            except Exception as e:
+                st.error(f"❌ {e}")
+                st.session_state.orders_saved = False
+                _cleanup(tmp.name)
 
     if st.session_state.orders_saved:
         st.markdown(
@@ -1036,6 +1108,8 @@ with col2, _step_card("步骤2：上传订单"):
                     [] if k == "exec_errors_list" else "" if k == "orders_name" or k == "csv_orders_text" else False
                 )
             st.session_state.auto_export_msg = None
+            st.session_state.orders_cleared_id = st.session_state.get("orders_upload_id")
+            st.session_state.orders_upload_id = None
             st.rerun()
 
 # ── 列3：导出表格 ────────────────────────────────────────────────
