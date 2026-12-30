@@ -101,24 +101,34 @@ def _is_shortcut(uploaded):
 
 _A_SYSTEM_RULES_MD = r"""
 ### 一、这个功能做什么
-读订单每一行的 SKU → 到「翻译模板」里找这个 SKU 的规则 → 按规则改写「定制项」列；同时自动填物流渠道 / 时效，按需给敏感货打标。原文件的图片、格式、其它 sheet 全部保留。
+读订单每一行的 SKU → 到「翻译模板」里找这个 SKU 的规则 → 按规则改写「定制项」列；同时自动填物流渠道 / 购买配送服务，按需给敏感货打标。原文件的图片、格式、其它 sheet 全部保留。
 
-以本次 CG 订单为例（**列位置会随模板变化，系统按列名定位，不写死列号**）：
+以 CG 订单为例（**列位置会随订单模板变化，系统按表头名定位，不写死列号**）：
 
 | 列 | 表头 | 系统动作 |
 |------|------|------|
 | E | SKU | 只有模板里写了 `^` 规则才可能加后缀 |
 | I | 客人图片 | 该 SKU 写了 `[敏感货]` 时写入数字 1 |
 | K | 定制项 | **主战场**：按规则翻译 / 删行 / 加行 |
-| AE | 买家选择渠道类型 | 自动填：加急 Y → 快递 / 2；N → 经济线 / 1 |
-| AT | 购买配送服务 | 自动填：同上 |
+| AC | 收货国家(英文code) | **只读不改**：是 `US`（或空）按美国规则，其它国家「购买配送服务」一律填 2 |
+| AE | 买家选择渠道类型 | 自动填：加急列是 `Y` → 快递，否则 经济线 |
+| AU | 购买配送服务 | 自动填：美国订单按加急 + 标记填 1 / 2 / 3；非美国一律 **2** |
 
 > A 系统**不会删除或新增列**，也不会动图片。若你拿到的文件少了「临时列(需删除)」，那是人工或 B 系统处理的。
 
-### 二、规则怎么写
+### 二、模板文件与子表（2026-12-25 新增）
+两家店铺的模板可以合在**同一个 Excel** 里，每家店占一张**子表**（如 `CG`、`PRE`），每张子表都是同样的三列：序号 / sku / 翻译模板。
+
+- 上传后「步骤1」卡片会出现 **「选择子表（店铺模板）」下拉框**：选哪张，就按哪张的规则翻译；
+- 只有一张子表的工作簿不出下拉框，自动用第一张；
+- 切换子表会让上一轮转化结果作废，需要重新点「开始转化」；
+- **订单文件名以子表名开头时（`CG12.29.xls` → `CG`，`PRE12.28.xls` → `PRE`），上传订单后会自动切到对应子表**，下拉框下面会提示一句；不对的话手动改一下即可，改完不会再被自动改回去；
+- 徽标会显示当前用的子表，如 `✅ 翻译模板.xlsx · 子表「CG」（52 行）`。
+
+### 三、规则怎么写
 在「翻译模板」列里，**一行一条规则，行尾加 `;`**（最后一行可省略）。系统按 `;` 和换行切分，写成一行用 `;` 连起来也能识别。
 
-`CG翻译模板.xlsx` 里的真实例子：
+`翻译模板.xlsx` 的 `CG` 子表里的真实例子：
 
 | SKU | 模板里怎么写 | 效果 |
 |------|------|------|
@@ -130,7 +140,7 @@ _A_SYSTEM_RULES_MD = r"""
 1. `=` 是**整键 / 整键值精确匹配**，不在长文本里做子串替换：`[Black]=[黑]` 只改值正好是 `Black` 的，`Blackish` 不会被动。
 2. 英文拼写、大小写、空格必须和订单完全一致（模板里 `[ Auburn]` 前面就带一个空格，这种最容易漏）。
 
-### 三、五种操作符（按执行顺序）
+### 四、五种操作符（按执行顺序）
 | 符号 | 名称 | 写法 | 真实例子 | 说明 |
 |------|------|------|------|------|
 | `^` | 改 SKU | `^[条件] , 后缀` | `^[NO:NO],[NO:NO]-B2B;` | 满足条件时给 SKU 加后缀；后缀里的 `[键]` 会替换成该键的值 |
@@ -139,7 +149,7 @@ _A_SYSTEM_RULES_MD = r"""
 | `++` | 指定位置插入 | `[位置] ++ [内容]` | `[前面有云:白云] ++ [背后有云:白云]` | 插在指定行后面 |
 | `+` | 行末追加 | `+[内容]` | `+[注意:加急]` | 追加到定制项最后一行 |
 
-### 四、条件与修饰符
+### 五、条件与修饰符
 | 符号 | 含义 | 例子 |
 |------|------|------|
 | `[]` | 包住键名 / 键值 / 条件 | `[尺寸:L]` |
@@ -148,12 +158,13 @@ _A_SYSTEM_RULES_MD = r"""
 | `\|` | 满足其一 | `[尺寸:L\|尺寸:M]` |
 | `;` | 规则分隔 | `![NO:NO];[Name]=[名字];` |
 
-### 五、多条规则怎么执行
+### 六、多条规则怎么执行
 1. 同一个 SKU 的多条规则，从上到下依次执行
 2. 不同操作符有固定顺序：`^` → `!` → `=` → `++` → `+`
 3. 条件内部先看 `[]`，再看 `&`，最后 `\|`
+4. 某一段规则写错只丢那一段，同一 SKU 的其它规则照常执行（会在「规则解析错误」里提示）
 
-### 六、敏感货标记
+### 七、敏感货标记
 在原有规则下面**另起一行写 `[敏感货]`**（它是最后一条，行尾不用分号）：
 
 ```text
@@ -169,8 +180,19 @@ _A_SYSTEM_RULES_MD = r"""
 - 转化后看结果统计「🚩 敏感货标记行数」确认生效
 - 找不到「客人图片」列时只跳过标记，翻译照常执行
 
-### 七、购买配送服务的两种特殊规则（2026-11-30 新增）
-默认按美国规则：经济线填 1、快递填 2。个别 SKU 需要填 2 或 3，在该 SKU 规则最下方单独写一行标记：
+### 八、购买配送服务怎么填
+分两步：**先看收货国家，再看加急 + 标记**。
+
+**第一步：看 AC 列「收货国家(英文code)」（2026-12-13 新增）**
+
+| AC 列收货国家 | 走哪套规则 | 购买配送服务 |
+|------|------|------|
+| `US` / `us` | 下面的美国规则（含标记） | 按加急 + 标记，见第二步 |
+| 其它国家（CA、GB、AU…） | 不看加急、不看标记 | **一律填 2** |
+| 空着 / 订单没有这一列 | 按美国规则 | 按加急 + 标记，见第二步 |
+
+**第二步：美国订单的规则**
+默认：经济线填 **1**、快递填 **2**。个别 SKU 需要填 2 或 3，在该 SKU 规则最下方单独写一行标记：
 
 ```text
 [Name]=[名字];
@@ -189,14 +211,16 @@ _A_SYSTEM_RULES_MD = r"""
 
 - 都是标记、不是翻译规则：单独一行、行尾不用分号
 - 两种标记可以同时写；都写时按特殊填 3
-- 只有标记、没有翻译规则的 SKU 也有效
-- 只影响「购买配送服务」列，渠道列仍按加急填经济线 / 快递
+- 只有标记、没有翻译规则的 SKU 也有效，不会报解析失败
+- 只影响「购买配送服务」列；渠道列（快递 / 经济线）始终只看「加急」列，不受国家影响
 
-### 八、常见问题
+### 九、常见问题
 - **报「规则源为空」**：规则里写了 `[]=[xx]`，方括号里没内容。删掉这条即可，其它规则不受影响。
 - **SKU 没被翻译**：订单用的是子 SKU（`CZY…`），模板只有父 SKU（`CAJJ…`）。在模板补一条子 SKU 行，或让技术补别名。
+- **「已跳过」特别多**：先看「选择子表」是不是选错了——另一家店的 SKU 在当前子表里查不到规则。
 - **某个值没替换**：检查英文拼写 / 空格 / 大小写是否和订单完全一致。
 - **渠道、时效没填**：确认订单有「加急」列，且这一行有 SKU。
+- **非美国订单配送服务还是 1**：看 AC 列是不是 `US` 或空（空按美国算）；订单没有 AC 列时也按美国规则。
 """
 
 _B_SYSTEM_RULES_MD = r"""
@@ -554,6 +578,7 @@ for key, default in [
     ("template_sheets", []), ("template_sheet", ""),
     ("template_upload_id", None), ("template_cleared_id", None),
     ("orders_upload_id", None), ("orders_cleared_id", None),
+    ("auto_sheet_order_id", None), ("auto_sheet_note", None),
     ("orders_df", None), ("orders_name", ""), ("orders_saved", False),
     ("orders_wb", None), ("orders_path", None),
     ("result_path", None), ("stat_modified", 0), ("stat_skipped", 0), ("stat_ac_as", 0),
@@ -894,6 +919,65 @@ def _load_template_with_errors(file_path: str, sheet_name=None):
     return parsed, df, errors, sku_col, rule_col
 
 
+def _sheet_from_order_name(sheets, filename):
+    """订单文件名 → 该用哪张子表：CG12.29.xls → CG，PRE12.28.xls → PRE。
+
+    文件名（去扩展名、转大写）以子表名开头即命中；多个命中时取最长的子表名。
+    对不上返回 None。
+    """
+    if not sheets or not filename:
+        return None
+    stem = os.path.splitext(str(filename).strip())[0].strip().upper()
+    for s in sorted((str(x) for x in sheets), key=len, reverse=True):
+        t = s.strip().upper()
+        if t and stem.startswith(t):
+            return s
+    return None
+
+
+def _auto_pick_sheet_for_order():
+    """订单文件名能对上某张子表时（如 CG12.29.xls），自动把模板切到那张子表。
+
+    - 同一份订单只自动判一次；用户手动改了下拉框就不再干预（换新订单会重新判）
+    - 必须在本轮下拉框实例化之前调用（可在脚本开头，或模板上传成功之后）
+    """
+    if not st.session_state.get("template_saved"):
+        return
+    sheets = st.session_state.get("template_sheets") or []
+    if len(sheets) <= 1:
+        return
+    uf = st.session_state.get("orders_uploader")
+    if uf is None:
+        return
+    _oid = str(getattr(uf, "file_id", "") or
+               "%s|%s" % (getattr(uf, "name", ""), getattr(uf, "size", 0)))
+    if _oid == st.session_state.get("auto_sheet_order_id"):
+        return  # 这份订单已经自动判过
+    st.session_state.auto_sheet_order_id = _oid
+    _oname = getattr(uf, "name", "")
+    hit = _sheet_from_order_name(sheets, _oname)
+    st.session_state.auto_sheet_note = ({"sheet": hit, "file": _oname} if hit else None)
+    if not hit or hit == st.session_state.get("template_sheet"):
+        return
+    tpl_path = st.session_state.get("template_path")
+    if not (tpl_path and os.path.exists(tpl_path)):
+        return
+    try:
+        parsed, df, errors, _, _ = _load_template_with_errors(tpl_path, sheet_name=hit)
+    except Exception as e:
+        st.session_state.auto_sheet_note = None
+        logging.getLogger(__name__).warning(f"按订单文件名自动选子表失败: {e}")
+        return
+    st.session_state.template_rules = parsed
+    st.session_state.template_df = df
+    st.session_state.template_sheet = hit
+    st.session_state.parse_errors_list = errors
+    st.session_state.processing_done = False
+    _cleanup(st.session_state.result_path)
+    st.session_state.result_path = None
+    st.session_state["template_sheet_pick"] = hit
+
+
 def _parse_template_from_df(df: pd.DataFrame):
     """
     直接从 DataFrame 解析模板规则（跳过 Excel 文件 I/O 往返）。
@@ -960,6 +1044,9 @@ def _parse_template_from_df(df: pd.DataFrame):
 # ║              横向四列布局（云端版：手动上传 → 转化 → 下载）      ║
 # ╚════════════════════════════════════════════════════════════════╝
 
+# 订单文件名对上某张子表（CG12.29.xls → CG）时，先自动切过去；下拉框还没渲染，改状态是合法的
+_auto_pick_sheet_for_order()
+
 col1, col2, col3, col4 = st.columns(4, gap="small")
 
 # ── 列1：上传模板 ────────────────────────────────────────────────
@@ -1009,6 +1096,7 @@ with col1, _step_card("步骤1：上传模板"):
                 st.session_state.csv_template_text = ""
                 st.session_state.template_upload_id = _file_id
                 st.session_state.template_cleared_id = None
+                _auto_pick_sheet_for_order()  # 订单已先传过的话，顺手按订单文件名选子表
                 _ensure_callie_loaded()
             except Exception as e:
                 st.error(f"❌ {e}")
@@ -1022,14 +1110,22 @@ with col1, _step_card("步骤1：上传模板"):
             # 工作簿里有多张子表（两家店铺各一张）→ 让用户选这次用哪张
             if st.session_state.get("template_sheet_pick") not in _sheets:
                 st.session_state["template_sheet_pick"] = _cur_sheet
+            # 不传 index：选中值统一由 session_state["template_sheet_pick"] 决定
+            # （上传时、自动选子表时都会先写好它；这里再传默认值会触发 Streamlit 的告警）
             _picked = st.selectbox(
                 "选择子表（店铺模板）", _sheets,
-                index=_sheets.index(_cur_sheet) if _cur_sheet in _sheets else 0,
                 key="template_sheet_pick",
                 help="这个工作簿里有多个子表：选哪张，就按哪张的翻译规则翻译订单。",
             )
         else:
             _picked = _cur_sheet
+
+        # 自动选子表时给一句提示（仅当当前子表就是自动选中的那张才显示，
+        # 用户手动改成别的子表后提示自动消失）
+        _note = st.session_state.get("auto_sheet_note")
+        if len(_sheets) > 1 and _note and _note.get("sheet") == st.session_state.get("template_sheet"):
+            st.caption("🔎 已按订单文件名（%s）自动选到子表「%s」；不对的话可直接在上面改。" %
+                       (_note.get("file", ""), _note.get("sheet", "")))
 
         # 切换了子表 → 按新子表重新加载规则，并作废上一轮的结果
         if _picked and _picked != _cur_sheet:
@@ -1066,6 +1162,8 @@ with col1, _step_card("步骤1：上传模板"):
                 )
             st.session_state.template_cleared_id = st.session_state.get("template_upload_id")
             st.session_state.template_upload_id = None
+            st.session_state.auto_sheet_note = None
+            st.session_state.auto_sheet_order_id = None
             # 下拉框的选择不用在这清：下次上传新模板时会被重置到第一个子表；
             # 这里 pop 掉它的 key 会让控件状态失配，反而出错。
             st.rerun()
@@ -1081,7 +1179,8 @@ with col2, _step_card("步骤2：上传订单"):
         # 否则转化完只要再点任何东西（比如导出），结果就会被清空重建。
         _ord_id = str(getattr(orders_file, "file_id", "") or
                       "%s|%s" % (orders_file.name, getattr(orders_file, "size", 0)))
-        if _ord_id == st.session_state.get("orders_upload_id") or                 _ord_id == st.session_state.get("orders_cleared_id"):
+        if (_ord_id == st.session_state.get("orders_upload_id")
+                or _ord_id == st.session_state.get("orders_cleared_id")):
             pass  # 同一份订单：已处理过 / 已被清除，保持现状
         else:
             _cleanup(st.session_state.orders_path)
